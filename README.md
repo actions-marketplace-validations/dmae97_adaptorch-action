@@ -165,7 +165,7 @@ These checks match patterns and count lines. They cannot tell whether existing t
 | You want | Use |
 | --- | --- |
 | To see what a pull request did to its tests | This Action |
-| The same gate before you push, or inside your agent | [adaptorch-skills](https://github.com/dmae97/adaptorch-skills), MIT License |
+| The same gate before you push, or inside your agent | [adaptorch-skills](https://github.com/dmae97/adaptorch-skills), ClassicMate Installation and Use License |
 | To know whether your tests would notice a bug | A mutation tester such as [Stryker](https://github.com/stryker-mutator/stryker-js) or [mutmut](https://github.com/boxed/mutmut) |
 | Known keys stopped before they reach GitHub | [Push protection](https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection), on by default for your pushes to public repositories |
 | Secrets anywhere in your Git history | [TruffleHog](https://github.com/trufflesecurity/trufflehog), or [Gitleaks](https://github.com/gitleaks/gitleaks) and its successor [Betterleaks](https://github.com/betterleaks/betterleaks) |
@@ -334,4 +334,4 @@ Did it question an honest change, or miss a trick? [Open an issue](https://githu
 
 ## License
 
-Proprietary, with public source. Copyright ClassicMate. See [LICENSE](LICENSE). The gate itself, `test_gate.py`, is also available under the MIT License in [adaptorch-skills](https://github.com/dmae97/adaptorch-skills/blob/main/skills/adaptorch-verify/scripts/test_gate.py).
+Proprietary, with public source. Copyright ClassicMate. See [LICENSE](LICENSE). The gate itself, `test_gate.py`, is also in [adaptorch-skills](https://github.com/dmae97/adaptorch-skills/blob/main/skills/adaptorch-verify/scripts/test_gate.py), under the [ClassicMate Installation and Use License](https://github.com/dmae97/adaptorch-skills/blob/main/LICENSE), which lets you install and use it unmodified.
