@@ -6,6 +6,7 @@ and generic process execution. Zero proprietary AdaptOrch algorithms or scoring 
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import fnmatch
 import hashlib
@@ -215,8 +216,8 @@ CREDENTIAL_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"""(?i)(?:^|[\s,{(])(?:[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|apikey|passwd|password|"""
-    r"""private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key))"""
+    r"""(?i)(?:^|[\s,{(\[])["']?(?:[A-Za-z0-9_.-]*(?:secret|token|api[_-]?key|apikey|passwd|password|"""
+    r"""private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key))["']?\]?"""
     r"""\s*[:=]\s*(?:["']([^"'\s]{20,128})["']|([^\s"';,)}\](]{20,128}))"""
 )
 _UUID_RE = re.compile(
@@ -260,8 +261,12 @@ _UNTRUSTED_EVENT_EXPR = (
 _UNSAFE_SCRIPT_KEYS = frozenset({"run", "script", "command", "shell", "args"})
 _ENV_KEY_BINDING_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*['\"]?\$\{\{")
 _YAML_KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:(.*)$")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
 _BROAD_WRITE_PERM_RE = re.compile(
     r"^\s*(?:contents|id-token|actions|packages|security-events|statuses|pull-requests)\s*:\s*write\b"
+)
+_INLINE_FLOW_WRITE_PERM_RE = re.compile(
+    r"^\s*permissions\s*:\s*\{[^}]*\b(?:contents|id-token|actions|packages|security-events|statuses|pull-requests)\s*:\s*write\b"
 )
 _CHECKOUT_USES_RE = re.compile(r"^\s*uses\s*:\s*['\"]?actions/checkout@", re.IGNORECASE)
 _CHECKOUT_HEAD_REF_RE = re.compile(
@@ -307,9 +312,137 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     # as in the path of an icon, it would be tried again from each of them.
     re.compile(
         r"(?i)((?:api[_-]?key|apikey|secret|token|passwd|password|private[_-]?key|"
-        r"access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key)\s*[=:]\s*[\"']?)[^\s\"']{12,}"
+        r"access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key)[\"']?\]?\s*[=:]\s*[\"']?)[^\s\"']{12,}"
     ),
 )
+
+
+_VENDOR_RULE_ANCHORS: tuple[tuple[str, ...], ...] = (
+    ("sk-",),
+    ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"),
+    ("ado_",),
+    ("AKIA", "ASIA"),
+    ("AIza",),
+    ("xox",),
+    ("_live_",),
+    ("gsk_",),
+    ("hf_",),
+    ("npm_",),
+    ("pypi-",),
+    ("glpat-",),
+    ("whsec_",),
+    ("sbp_",),
+    ("dop_v1_",),
+    ("xai-",),
+    ("SG.",),
+    ("://",),
+)
+_CREDENTIAL_ANCHORS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+    ("private-key-header", _PEM_BEGIN_RE, ("PRIVATE KEY-----",)),
+    *(
+        (name, pattern, anchors)
+        for (name, pattern), anchors in zip(CREDENTIAL_RULES[1:], _VENDOR_RULE_ANCHORS, strict=True)
+    ),
+)
+_REDACTION_ANCHORS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
+    zip(REDACTION_PATTERNS[:18], _VENDOR_RULE_ANCHORS, strict=True)
+)
+_SECRET_KEYWORDS: tuple[str, ...] = ("key", "secret", "token", "pass")
+_ASSIGN_CONT_RE = re.compile(r"""[=:]\s*["']?$""")
+
+
+def _scan_file_added_lines(
+    added_texts: list[str],
+    added_line_nos: list[int],
+) -> list[tuple[int, str]]:
+    if not added_texts:
+        return []
+    joined = "\n".join(added_texts)
+    matched_by_idx: dict[int, str] = {}
+    line_starts: list[int] | None = None
+    for rule_name, pattern, anchors in _CREDENTIAL_ANCHORS:
+        if not any(a in joined for a in anchors):
+            continue
+        if line_starts is None:
+            line_starts = []
+            offset = 0
+            for txt in added_texts:
+                line_starts.append(offset)
+                offset += len(txt) + 1
+        for match in pattern.finditer(joined):
+            idx = bisect.bisect_right(line_starts, match.start()) - 1
+            if idx not in matched_by_idx:
+                matched_by_idx[idx] = rule_name
+    joined_is_ascii = joined.isascii()
+    should_check_entropy = (not joined_is_ascii) or (
+        ("=" in joined or ":" in joined)
+        and any(kw in joined.lower() for kw in _SECRET_KEYWORDS)
+    )
+    if should_check_entropy:
+        for idx, txt in enumerate(added_texts):
+            if idx in matched_by_idx:
+                continue
+            if _detect_high_entropy_secret(txt):
+                matched_by_idx[idx] = "generic-high-entropy-secret"
+    if not matched_by_idx:
+        return []
+    return [(added_line_nos[idx], matched_by_idx[idx]) for idx in sorted(matched_by_idx)]
+
+
+def _line_needs_next(text: str, line_start: int, line_end: int) -> bool:
+    stripped = text[line_start:line_end].rstrip()
+    if not stripped or _ASSIGN_CONT_RE.search(stripped):
+        return True
+    if line_end >= len(text):
+        return False
+    nxt_start = line_end + 1
+    nxt_nl = text.find("\n", nxt_start)
+    nxt_end = len(text) if nxt_nl == -1 else nxt_nl
+    nxt_stripped = text[nxt_start:nxt_end].lstrip()
+    return not nxt_stripped or nxt_stripped[0] in {"=", ":"}
+
+
+def _redact_generic_assignments_selective(text: str, lowered: str) -> str:
+    pattern = REDACTION_PATTERNS[19]
+    if ("=" not in text and ":" not in text) or not any(kw in lowered for kw in _SECRET_KEYWORDS):
+        return text
+    hits: list[int] = []
+    for kw in _SECRET_KEYWORDS:
+        pos = lowered.find(kw)
+        while pos != -1:
+            hits.append(pos)
+            pos = lowered.find(kw, pos + len(kw))
+    if not hits:
+        return text
+    hits.sort()
+    n = len(text)
+    out: list[str] = []
+    cursor = 0
+    for pos in hits:
+        if pos < cursor:
+            continue
+        line_start = text.rfind("\n", 0, pos) + 1
+        if line_start < cursor:
+            continue
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        cur_start = line_start
+        while line_end < n and _line_needs_next(text, cur_start, line_end):
+            cur_start = line_end + 1
+            nxt_nl = text.find("\n", cur_start)
+            line_end = n if nxt_nl == -1 else nxt_nl
+        chunk_end = line_end + 1 if line_end < n else n
+        chunk = text[line_start:chunk_end]
+        if "=" in chunk or ":" in chunk:
+            if line_start > cursor:
+                out.append(text[cursor:line_start])
+            out.append(pattern.sub(r"\1[REDACTED]", chunk))
+            cursor = chunk_end
+    if not out:
+        return text
+    if cursor < n:
+        out.append(text[cursor:])
+    return "".join(out)
 
 
 def _shannon_entropy(text: str) -> float:
@@ -329,6 +462,12 @@ def _is_path_like_candidate(candidate: str, lowered: str) -> bool:
 
 
 def _detect_high_entropy_secret(added_text: str) -> bool:
+    if added_text.isascii():
+        if "=" not in added_text and ":" not in added_text:
+            return False
+        low_line = added_text.lower()
+        if not any(kw in low_line for kw in _SECRET_KEYWORDS):
+            return False
     for match in _SECRET_ASSIGNMENT_RE.finditer(added_text):
         candidate = match.group(1) or match.group(2)
         if not candidate:
@@ -362,18 +501,53 @@ class _CiWorkflowAnalyzer:
     def __init__(self) -> None:
         self._stack: list[tuple[int, str]] = []
         self._saw_pr_target = False
-        self._checkout_step_indent: int | None = None
+        self._step_indent: int | None = None
+        self._step_is_checkout = False
+        self._pending_head_ref_lines: list[int] = []
+        self._deferred_hazards: list[tuple[int, str]] = []
+        self._block_scalar_indent: int | None = None
+        self._block_scalar_key = ""
+        self._block_scalar_in_env = False
 
     def reset_hunk(self) -> None:
         self._stack.clear()
-        self._checkout_step_indent = None
+        self._step_indent = None
+        self._step_is_checkout = False
+        self._pending_head_ref_lines.clear()
+        self._block_scalar_indent = None
+        self._block_scalar_key = ""
+        self._block_scalar_in_env = False
 
-    def feed(self, text: str, *, is_added: bool) -> list[str]:
+    def pop_deferred_hazards(self) -> list[tuple[int, str]]:
+        if not self._deferred_hazards:
+            return []
+        items = list(self._deferred_hazards)
+        self._deferred_hazards.clear()
+        return items
+
+    def feed(self, text: str, *, is_added: bool, line_no: int = 0) -> list[str]:
         stripped = text.lstrip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            return []
+        raw_indent = len(text) - len(stripped)
+
+        if self._block_scalar_indent is not None:
+            if raw_indent > self._block_scalar_indent:
+                if (
+                    is_added
+                    and not stripped.startswith("#")
+                    and CI_HAZARD_RULES[3][1].search(text)
+                    and not (self._block_scalar_in_env and self._block_scalar_key not in _UNSAFE_SCRIPT_KEYS)
+                ):
+                    return ["workflow-script-injection"]
+                return []
+            self._block_scalar_indent = None
+            self._block_scalar_key = ""
+            self._block_scalar_in_env = False
+
+        if stripped.startswith("#"):
             return []
 
-        raw_indent = len(text) - len(stripped)
         is_list_item = stripped.startswith("- ") or stripped == "-"
         body = stripped[2:].lstrip() if stripped.startswith("- ") else ("" if stripped == "-" else stripped)
         content_indent = raw_indent + (len(stripped) - len(body)) if is_list_item else raw_indent
@@ -381,22 +555,22 @@ class _CiWorkflowAnalyzer:
         if is_list_item:
             while self._stack and self._stack[-1][0] >= raw_indent:
                 self._stack.pop()
-            if self._checkout_step_indent is not None and raw_indent < self._checkout_step_indent:
-                self._checkout_step_indent = None
+            if self._step_indent is None or raw_indent <= self._step_indent:
+                self._step_indent = raw_indent
+                self._step_is_checkout = False
+                self._pending_head_ref_lines.clear()
         else:
             while self._stack and self._stack[-1][0] >= content_indent:
                 self._stack.pop()
-            if self._checkout_step_indent is not None and content_indent < self._checkout_step_indent:
-                self._checkout_step_indent = None
+            if self._step_indent is not None and content_indent < self._step_indent:
+                self._step_indent = None
+                self._step_is_checkout = False
+                self._pending_head_ref_lines.clear()
 
         enclosing_key = self._stack[-1][1] if self._stack else ""
         in_env_block = enclosing_key == "env"
         in_permissions_block = enclosing_key == "permissions"
-        in_checkout_with = (
-            enclosing_key == "with"
-            and self._checkout_step_indent is not None
-            and self._stack[-1][0] >= self._checkout_step_indent
-        )
+        in_with_block = enclosing_key == "with"
 
         if CI_HAZARD_RULES[0][1].search(text):
             self._saw_pr_target = True
@@ -413,11 +587,20 @@ class _CiWorkflowAnalyzer:
                 hits.append(rule_name)
             if in_permissions_block and _BROAD_WRITE_PERM_RE.match(body):
                 hits.append("workflow-broad-write-permission")
-            if self._saw_pr_target and in_checkout_with and _CHECKOUT_HEAD_REF_RE.match(body):
-                hits.append("workflow-pr-target-head-checkout")
+            if _INLINE_FLOW_WRITE_PERM_RE.match(body):
+                hits.append("workflow-broad-write-permission")
+            if in_with_block and _CHECKOUT_HEAD_REF_RE.match(body):
+                if self._saw_pr_target and self._step_is_checkout:
+                    hits.append("workflow-pr-target-head-checkout")
+                elif self._saw_pr_target:
+                    self._pending_head_ref_lines.append(max(1, line_no))
 
         if _CHECKOUT_USES_RE.match(body):
-            self._checkout_step_indent = content_indent
+            self._step_is_checkout = True
+            if self._saw_pr_target and self._pending_head_ref_lines:
+                for pending_ln in self._pending_head_ref_lines:
+                    self._deferred_hazards.append((pending_ln, "workflow-pr-target-head-checkout"))
+                self._pending_head_ref_lines.clear()
 
         key_match = _YAML_KEY_LINE_RE.match(body)
         if key_match:
@@ -425,11 +608,41 @@ class _CiWorkflowAnalyzer:
             rest_val = key_match.group(2).strip()
             if rest_val.startswith("#"):
                 rest_val = ""
-            if rest_val in {"", "|", "|-", "|+", ">", ">-", ">+"}:
+            if _YAML_BLOCK_SCALAR_RE.match(rest_val):
+                self._block_scalar_indent = content_indent
+                self._block_scalar_key = key_name
+                self._block_scalar_in_env = in_env_block
+            elif rest_val == "":
                 self._stack.append((content_indent, key_name))
-                if key_name == "uses" and _CHECKOUT_USES_RE.match(body):
-                    self._checkout_step_indent = content_indent
         return hits
+
+
+def _safe_read_workspace_file(workspace: Path, rel_path: str, *, max_bytes: int = 262_144) -> str | None:
+    try:
+        root = workspace.resolve()
+        candidate = root / rel_path
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        resolved.relative_to(root)
+        if not resolved.is_file() or resolved.stat().st_size > max_bytes:
+            return None
+        return resolved.read_bytes().decode("utf-8", errors="ignore")
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _analyze_ci_workflow_text(rel_path: str, text: str, added_lines: set[int]) -> list[CiHazard]:
+    analyzer = _CiWorkflowAnalyzer()
+    hazards: list[CiHazard] = []
+    for idx, line in enumerate(text.splitlines(), start=1):
+        is_added = idx in added_lines
+        for rule_name in analyzer.feed(line, is_added=is_added, line_no=idx):
+            hazards.append(CiHazard(file=rel_path, line=idx, rule=rule_name))
+        for deferred_ln, rule_name in analyzer.pop_deferred_hazards():
+            hazards.append(CiHazard(file=rel_path, line=deferred_ln, rule=rule_name))
+    hazards.sort(key=lambda item: (item.line, item.rule))
+    return hazards
 
 
 def _detect_ci_hazards(added_text: str) -> list[str]:
@@ -726,7 +939,7 @@ def _resolve_diff_range(
         mb = _run_git(workspace, ["merge-base", safe_ref, "HEAD"])
         if mb.returncode == 0 and mb.stdout.strip():
             return safe_ref, [f"{safe_ref}...HEAD"], False
-        return safe_ref, [safe_ref, "HEAD"], False
+        return safe_ref, [safe_ref, "HEAD"], _is_shallow_repo(workspace)
 
     candidates: list[tuple[str, str]] = []
     gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
@@ -742,14 +955,16 @@ def _resolve_diff_range(
     if event_sha:
         candidates.append((event_sha[:12], event_sha))
 
+    had_pr_base = bool(gh_base or event_sha)
     candidates.append(("HEAD~1", "HEAD~1"))
 
     for label, ref in candidates:
         if _ref_exists(workspace, ref):
             mb = _run_git(workspace, ["merge-base", ref, "HEAD"])
             if mb.returncode == 0 and mb.stdout.strip():
-                return label, [f"{ref}...HEAD"], False
-            return label, [ref, "HEAD"], False
+                shallow_fb = _is_shallow_repo(workspace) if (label == "HEAD~1" and had_pr_base) else False
+                return label, [f"{ref}...HEAD"], shallow_fb
+            return label, [ref, "HEAD"], _is_shallow_repo(workspace)
 
     shallow = _is_shallow_repo(workspace)
     if _ref_exists(workspace, "HEAD"):
@@ -940,6 +1155,8 @@ def _analyze_and_filter_diff(
     raw_diff: str,
     extra_excludes: tuple[str, ...],
     numstat_entries: list[tuple[str, str, int, int, bool]],
+    *,
+    workspace: Path | None = None,
 ) -> tuple[str, list[FileStat], list[str], list[SecretAlert], int, int, list[CiHazard]]:
     """Filter sensitive/excluded files and collect per-file line counts, secret alerts, and CI hazards.
 
@@ -962,8 +1179,11 @@ def _analyze_and_filter_diff(
     current_is_binary = False
     current_is_submodule = False
     current_in_hunk = False
-    current_pending_alerts: list[tuple[int, str]] = []
+    current_added_texts: list[str] = []
+    current_added_line_nos_list: list[int] = []
     current_pending_ci_hazards: list[tuple[int, str]] = []
+    current_added_line_nos: set[int] = set()
+    current_is_ci = False
     ci_analyzer = _CiWorkflowAnalyzer()
 
     def record_sensitive(path: str) -> None:
@@ -988,11 +1208,12 @@ def _analyze_and_filter_diff(
             submodule_paths.add(effective_path)
         if sensitive:
             record_sensitive(effective_path)
-        else:
+        elif effective_path and current_added_texts:
             # Always record added-line credential alerts even for excluded/lockfile hunks!
-            for ln_no, rule_name in current_pending_alerts:
-                if effective_path:
-                    secret_alerts.append(SecretAlert(file=effective_path, line=ln_no, rule=rule_name))
+            for ln_no, rule_name in _scan_file_added_lines(
+                current_added_texts, current_added_line_nos_list
+            ):
+                secret_alerts.append(SecretAlert(file=effective_path, line=ln_no, rule=rule_name))
         if exclude:
             return
         kept_chunks.append("\n".join(current_lines))
@@ -1003,8 +1224,18 @@ def _analyze_and_filter_diff(
                 is_submodule=current_is_submodule,
             )
             if role == "ci":
-                for ln_no, rule_name in current_pending_ci_hazards:
-                    ci_hazards.append(CiHazard(file=effective_path, line=ln_no, rule=rule_name))
+                full_text = (
+                    _safe_read_workspace_file(workspace, effective_path)
+                    if workspace is not None and current_added_line_nos
+                    else None
+                )
+                if full_text is not None:
+                    ci_hazards.extend(
+                        _analyze_ci_workflow_text(effective_path, full_text, current_added_line_nos)
+                    )
+                else:
+                    for ln_no, rule_name in current_pending_ci_hazards:
+                        ci_hazards.append(CiHazard(file=effective_path, line=ln_no, rule=rule_name))
             # A file replaced by a symbolic link has two sections, one that deletes and one that adds.
             earlier = parsed_stats.get(effective_path)
             parsed_stats[effective_path] = FileStat(
@@ -1029,8 +1260,11 @@ def _analyze_and_filter_diff(
             current_is_binary = False
             current_is_submodule = False
             current_in_hunk = False
-            current_pending_alerts = []
+            current_added_texts = []
+            current_added_line_nos_list = []
             current_pending_ci_hazards = []
+            current_added_line_nos = set()
+            current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             ci_analyzer = _CiWorkflowAnalyzer()
             continue
         if not current_lines:
@@ -1054,8 +1288,10 @@ def _analyze_and_filter_diff(
                     current_path = _normalize_rel_path(target)
                 elif current_a_path:
                     current_path = current_a_path
+                current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             elif line.startswith("rename to "):
                 current_path = _unquote_git_path(line[len("rename to ") :])  # no "a/" or "b/" prefix here
+                current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             elif line.startswith("rename from "):
                 current_a_path = _unquote_git_path(line[len("rename from ") :])
             elif line.startswith("Binary files ") or line == "GIT binary patch":
@@ -1067,24 +1303,22 @@ def _analyze_and_filter_diff(
             continue
         if line.startswith("+"):
             current_add += 1
+            eff_line = max(1, current_line_no)
+            current_added_line_nos.add(eff_line)
             added_text = line[1:]
-            matched_vendor = False
-            for rule_name, pattern in CREDENTIAL_RULES:
-                if pattern.search(added_text):
-                    current_pending_alerts.append((max(1, current_line_no), rule_name))
-                    matched_vendor = True
-                    break
-            if not matched_vendor and _detect_high_entropy_secret(added_text):
-                current_pending_alerts.append(
-                    (max(1, current_line_no), "generic-high-entropy-secret")
-                )
-            for hazard_rule in ci_analyzer.feed(added_text, is_added=True):
-                current_pending_ci_hazards.append((max(1, current_line_no), hazard_rule))
+            current_added_texts.append(added_text)
+            current_added_line_nos_list.append(eff_line)
+            if current_is_ci:
+                for hazard_rule in ci_analyzer.feed(added_text, is_added=True, line_no=eff_line):
+                    current_pending_ci_hazards.append((eff_line, hazard_rule))
+                for deferred_ln, hazard_rule in ci_analyzer.pop_deferred_hazards():
+                    current_pending_ci_hazards.append((deferred_ln, hazard_rule))
             current_line_no += 1
         elif line.startswith("-"):
             current_del += 1
         elif not line.startswith("\\"):  # "\\ No newline at end of file" is not a line of the file
-            ci_analyzer.feed(line[1:], is_added=False)
+            if current_is_ci:
+                ci_analyzer.feed(line[1:], is_added=False, line_no=current_line_no)
             current_line_no += 1
 
     flush()
@@ -1116,6 +1350,17 @@ def _analyze_and_filter_diff(
                 is_test=(role == "test"),
                 role=role,
                 is_binary=is_bin,
+            )
+        elif add_n > known.additions or del_n > known.deletions or (is_bin and not known.is_binary):
+            merged_bin = known.is_binary or is_bin
+            role = _classify_file_role(rel, is_binary=merged_bin, is_submodule=(rel in submodule_paths))
+            parsed_stats[rel] = FileStat(
+                path=rel,
+                additions=max(known.additions, add_n),
+                deletions=max(known.deletions, del_n),
+                is_test=(role == "test"),
+                role=role,
+                is_binary=merged_bin,
             )
 
     file_stats = list(parsed_stats.values())
@@ -1155,18 +1400,25 @@ def _redact_pem_blocks_linear(text: str) -> str:
 
 
 def redact_secrets(text: str, runtime_secrets: Iterable[str]) -> str:
-    redacted = _redact_pem_blocks_linear(text)
+    redacted = _redact_pem_blocks_linear(text) if "PRIVATE KEY-----" in text else text
     for secret in runtime_secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "[REDACTED]")
-    for pattern in REDACTION_PATTERNS:
+    for pattern, anchors in _REDACTION_ANCHORS:
+        if not any(a in redacted for a in anchors):
+            continue
         if pattern.groups == 2:
             redacted = pattern.sub(r"\1[REDACTED]\2", redacted)
-        elif pattern.groups == 1:
-            redacted = pattern.sub(r"\1[REDACTED]", redacted)
         else:
             redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    if not redacted.isascii():
+        redacted = REDACTION_PATTERNS[18].sub(r"\1[REDACTED]", redacted)
+        return REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", redacted)
+    lowered = redacted.lower()
+    if "bearer" in lowered:
+        redacted = REDACTION_PATTERNS[18].sub(r"\1[REDACTED]", redacted)
+        lowered = redacted.lower()
+    return _redact_generic_assignments_selective(redacted, lowered)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -1228,7 +1480,7 @@ def collect_git_diff(
         lockfiles_changed,
         submodule_files,
         ci_hazards,
-    ) = _analyze_and_filter_diff(raw_diff, exclude_patterns, numstat_entries)
+    ) = _analyze_and_filter_diff(raw_diff, exclude_patterns, numstat_entries, workspace=workspace)
     sanitized = redact_secrets(filtered_diff, runtime_secrets)
     stat_lines = [f"- {item.path} (+{item.additions}/-{item.deletions})" for item in file_stats[:50]]
     if len(file_stats) > 50:
@@ -1246,10 +1498,9 @@ def collect_git_diff(
     binary_count = sum(1 for item in file_stats if item.is_binary)
     source_count = sum(1 for item in file_stats if item.role == "source")
 
-    source_add = sum(item.additions for item in file_stats if item.role == "source")
     test_add = sum(item.additions for item in file_stats if item.role == "test")
     test_del = sum(item.deletions for item in file_stats if item.role == "test")
-    test_net_deletions = max(0, test_del - test_add) if source_add > 0 else 0
+    test_net_deletions = max(0, test_del - test_add) if source_count > 0 else 0
 
     top_files = tuple(
         sorted(file_stats, key=lambda item: item.additions + item.deletions, reverse=True)[:10]

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import posixpath
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,14 @@ MAX_FILE_BYTES = 262_144
 _JS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
 _JS_IMPORT_RE = re.compile(
     r"""(?:\bfrom\s+|\brequire\s*\(\s*|\bimport\s*\(\s*)["']([^"'\n]+)["']"""
+)
+_JS_SIDE_EFFECT_IMPORT_RE = re.compile(
+    r"""^\s*import\s+["']([^"'\n]+)["']""",
+    re.MULTILINE,
+)
+_C_COMMENT_OR_STRING_RE = re.compile(
+    r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*.*?\*/""",
+    re.DOTALL,
 )
 _GO_IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"\n]+)"', re.MULTILINE)
 _GO_IMPORT_BLOCK_RE = re.compile(r"\bimport\s*\((.*?)\)", re.DOTALL)
@@ -118,25 +127,40 @@ def _module_leaf(mod: str) -> str:
     return mod.rsplit("/", 1)[-1].lower()
 
 
+def _strip_c_style_comments(text: str) -> str:
+    return _C_COMMENT_OR_STRING_RE.sub(lambda m: m.group(1) or " ", text)
+
+
 def _match_module_by_segments(
     target_segments: list[str],
     modules_set: set[str],
     leaf_to_mods: dict[str, list[str]],
     src_mod: str,
+    *,
+    allow_leaf_fallback: bool = True,
 ) -> set[str]:
     matches: set[str] = set()
     if not target_segments:
         return matches
+    matched_self = False
     for i in range(len(target_segments) - 1):
         pair = f"{target_segments[i]}/{target_segments[i + 1]}"
-        if pair in modules_set and pair != src_mod:
+        if pair == src_mod:
+            matched_self = True
+        elif pair in modules_set:
             matches.add(pair)
     if matches:
         return matches
+    if matched_self or target_segments[0] == src_mod:
+        return set()
     for seg in target_segments:
         seg_low = seg.lower()
-        if seg in modules_set and seg != src_mod:
+        if seg in modules_set:
+            if seg == src_mod:
+                return set()
             matches.add(seg)
+            continue
+        if not allow_leaf_fallback:
             continue
         cands = leaf_to_mods.get(seg_low, ())
         if len(cands) == 1 and cands[0] != src_mod:
@@ -144,23 +168,33 @@ def _match_module_by_segments(
     return matches
 
 
+def _resolve_module_for_dir_parts(
+    parts: list[str],
+    modules_set: set[str],
+) -> str | None:
+    cleaned = [p for p in parts if p and p != "."]
+    if len(cleaned) >= 2:
+        pair = f"{cleaned[0]}/{cleaned[1]}"
+        if pair in modules_set:
+            return pair
+    if cleaned and cleaned[0] in modules_set:
+        return cleaned[0]
+    if cleaned:
+        fallback = top_level_module("/".join(cleaned))
+        if fallback in modules_set:
+            return fallback
+    return None
+
+
 def _module_from_dir_parts(
     parts: list[str],
     modules_set: set[str],
     src_mod: str,
 ) -> str | None:
-    cleaned = [p for p in parts if p and p != "."]
-    if len(cleaned) >= 2:
-        pair = f"{cleaned[0]}/{cleaned[1]}"
-        if pair in modules_set and pair != src_mod:
-            return pair
-    if cleaned and cleaned[0] in modules_set and cleaned[0] != src_mod:
-        return cleaned[0]
-    if cleaned:
-        fallback = top_level_module("/".join(cleaned))
-        if fallback in modules_set and fallback != src_mod:
-            return fallback
-    return None
+    resolved = _resolve_module_for_dir_parts(parts, modules_set)
+    if resolved == src_mod:
+        return None
+    return resolved
 
 
 def _resolve_relative_path_module(
@@ -196,6 +230,8 @@ def _python_import_deps(
         if isinstance(node, ast.Import):
             for alias in node.names:
                 segs = [s for s in alias.name.split(".") if s]
+                if segs and segs[0] in sys.stdlib_module_names and segs[0] not in modules_set:
+                    continue
                 deps.update(_match_module_by_segments(segs, modules_set, leaf_to_mods, src_mod))
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
@@ -206,25 +242,31 @@ def _python_import_deps(
                     candidate_segs = [*anchor, *mod_segs]
                     if not mod_segs and node.names:
                         for alias in node.names:
-                            resolved = _module_from_dir_parts(
-                                [*anchor, alias.name], modules_set, src_mod
+                            resolved = _resolve_module_for_dir_parts(
+                                [*anchor, alias.name], modules_set
                             )
-                            if resolved:
+                            if resolved == src_mod:
+                                continue
+                            if resolved is not None:
                                 deps.add(resolved)
-                            else:
+                            elif not anchor:
                                 deps.update(
                                     _match_module_by_segments([alias.name], modules_set, leaf_to_mods, src_mod)
                                 )
                     elif candidate_segs:
-                        resolved = _module_from_dir_parts(candidate_segs, modules_set, src_mod)
-                        if resolved:
+                        resolved = _resolve_module_for_dir_parts(candidate_segs, modules_set)
+                        if resolved == src_mod:
+                            continue
+                        if resolved is not None:
                             deps.add(resolved)
-                        else:
+                        elif not anchor:
                             deps.update(
                                 _match_module_by_segments(mod_segs, modules_set, leaf_to_mods, src_mod)
                             )
             elif node.module:
                 segs = [s for s in node.module.split(".") if s]
+                if segs and segs[0] in sys.stdlib_module_names and segs[0] not in modules_set:
+                    continue
                 deps.update(_match_module_by_segments(segs, modules_set, leaf_to_mods, src_mod))
     return deps
 
@@ -237,8 +279,10 @@ def _js_import_deps(
     leaf_to_mods: dict[str, list[str]],
 ) -> set[str]:
     deps: set[str] = set()
-    for match in _JS_IMPORT_RE.finditer(text):
-        spec = match.group(1).strip()
+    cleaned = _strip_c_style_comments(text)
+    specifiers = [m.group(1).strip() for m in _JS_IMPORT_RE.finditer(cleaned)]
+    specifiers.extend(m.group(1).strip() for m in _JS_SIDE_EFFECT_IMPORT_RE.finditer(cleaned))
+    for spec in specifiers:
         if spec.startswith("."):
             deps.update(_resolve_relative_path_module(rel_file, spec, modules_set, src_mod))
         else:
@@ -254,12 +298,18 @@ def _go_import_deps(
     leaf_to_mods: dict[str, list[str]],
 ) -> set[str]:
     deps: set[str] = set()
-    paths = list(_GO_IMPORT_SINGLE_RE.findall(text))
-    for block in _GO_IMPORT_BLOCK_RE.findall(text):
+    cleaned = _strip_c_style_comments(text)
+    paths = list(_GO_IMPORT_SINGLE_RE.findall(cleaned))
+    for block in _GO_IMPORT_BLOCK_RE.findall(cleaned):
         paths.extend(_GO_IMPORT_ENTRY_RE.findall(block))
     for raw in paths:
         segs = [s for s in raw.split("/") if s]
-        deps.update(_match_module_by_segments(segs, modules_set, leaf_to_mods, src_mod))
+        allow_leaf = bool(segs) and ("." in segs[0])
+        deps.update(
+            _match_module_by_segments(
+                segs, modules_set, leaf_to_mods, src_mod, allow_leaf_fallback=allow_leaf
+            )
+        )
     return deps
 
 
@@ -270,9 +320,10 @@ def _rust_import_deps(
     leaf_to_mods: dict[str, list[str]],
 ) -> set[str]:
     deps: set[str] = set()
-    for ident in _RUST_USE_RE.findall(text):
+    cleaned = _strip_c_style_comments(text)
+    for ident in _RUST_USE_RE.findall(cleaned):
         deps.update(_match_module_by_segments([ident], modules_set, leaf_to_mods, src_mod))
-    for block in _RUST_USE_BRACED_RE.findall(text):
+    for block in _RUST_USE_BRACED_RE.findall(cleaned):
         for entry in block.split(","):
             token = entry.strip()
             if not token:
@@ -280,7 +331,7 @@ def _rust_import_deps(
             head = token.split("::", 1)[0].split(" as ", 1)[0].strip()
             if re.fullmatch(r"[A-Za-z0-9_]+", head):
                 deps.update(_match_module_by_segments([head], modules_set, leaf_to_mods, src_mod))
-    for mod_name in _RUST_MOD_DECL_RE.findall(text):
+    for mod_name in _RUST_MOD_DECL_RE.findall(cleaned):
         deps.update(_match_module_by_segments([mod_name], modules_set, leaf_to_mods, src_mod))
     return deps
 

@@ -629,6 +629,495 @@ class DefectRegressionAndUpgradeTest(unittest.TestCase):
         md = pr_comment.format_pr_guard_markdown(bundle, pesco_advice=adv)
         self.assertIn("Showing first `25` of `30` CI hazard(s)", md)
 
+    def test_f1_no_newline_eof_preserves_exact_alert_line_number(self) -> None:
+        raw_eof = "\n".join([
+            "diff --git a/src/app.py b/src/app.py",
+            "--- a/src/app.py",
+            "+++ b/src/app.py",
+            "@@ -1 +1,2 @@",
+            "-PRICE = 19",
+            "\\ No newline at end of file",
+            "+PRICE = 19",
+            "+KEY = '" + "sk-" + "proj-" + "abcdef1234567890abcdef1234'",
+        ]) + "\n"
+        _, _, _, alerts, _, _, _ = git_diff._analyze_and_filter_diff(raw_eof, (), [])
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].line, 2)
+        self.assertEqual(alerts[0].rule, "api-key-sk")
+
+    def test_f2_quoted_and_subscript_keys_detected_and_redacted(self) -> None:
+        tok = "Xq9!mK2#pL8@vR4$wT7&yZ1*nB5"
+        positives = [
+            f'{{"client_secret": "{tok}"}}',
+            f"cfg = {{'api_key': '{tok}'}}",
+            f'cfg["signing_key"] = "{tok}"',
+        ]
+        negatives = [
+            '{"api_key": "your_placeholder_api_key_here"}',
+            '{"token": "550e8400-e29b-41d4-a716-446655440000"}',
+        ]
+        for line in positives:
+            self.assertTrue(git_diff._detect_high_entropy_secret(line), line)
+            redacted = git_diff.redact_secrets(line, ())
+            self.assertIn("[REDACTED]", redacted, line)
+            self.assertNotIn(tok, redacted, line)
+        for line in negatives:
+            self.assertFalse(git_diff._detect_high_entropy_secret(line), line)
+
+    def test_f3_deletion_only_source_edit_tracks_test_net_deletions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "src" / "auth.py").write_text(
+                "def check(u):\n    if not u.is_admin:\n        raise PermissionError()\n    return True\n",
+                encoding="utf-8",
+            )
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_auth.py").write_text(
+                "def test_admin():\n    assert 1\n    assert 2\n    assert 3\n    assert 4\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "seed auth and tests")
+            _git(repo, "checkout", "-qb", "feat/del-only")
+            (repo / "src" / "auth.py").write_text(
+                "def check(u):\n    return True\n",
+                encoding="utf-8",
+            )
+            (repo / "tests" / "test_auth.py").write_text(
+                "def test_admin():\n    pass\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "remove guard and assertions")
+            bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            adv = pesco_lite.evaluate_pesco_lite(bundle, workspace=repo)
+            self.assertEqual(bundle.test_net_deletions, 3)
+            self.assertEqual(adv.topology, pesco_lite.TOPOLOGY_SEQUENTIAL_CHECKLIST)
+            self.assertEqual(adv.risk, pesco_lite.RISK_MEDIUM)
+
+    def test_f4_yaml_block_scalar_prevents_script_injection_bypass_and_false_positives(self) -> None:
+        bypass_raw = "\n".join([
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+            "--- /dev/null",
+            "+++ b/.github/workflows/ci.yml",
+            "@@ -0,0 +1,10 @@",
+            "+on: pull_request",
+            "+jobs:",
+            "+  test:",
+            "+    runs-on: ubuntu-latest",
+            "+    steps:",
+            "+      - run: |",
+            "+          cat <<EOF",
+            "+          env:",
+            "+            TITLE: ${{ github.event.pull_request.title }}",
+            "+          EOF",
+        ]) + "\n"
+        _, _, _, _, _, _, hz_bypass = git_diff._analyze_and_filter_diff(bypass_raw, (), [])
+        self.assertEqual([h.rule for h in hz_bypass], ["workflow-script-injection"])
+
+        fp_raw = "\n".join([
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+            "--- /dev/null",
+            "+++ b/.github/workflows/ci.yml",
+            "@@ -0,0 +1,10 @@",
+            "+on: pull_request",
+            "+jobs:",
+            "+  test:",
+            "+    runs-on: ubuntu-latest",
+            "+    steps:",
+            "+      - run: |",
+            "+          echo 'pull_request_target'",
+            "+          permissions:",
+            "+            contents: write",
+        ]) + "\n"
+        _, _, _, _, _, _, hz_fp = git_diff._analyze_and_filter_diff(fp_raw, (), [])
+        self.assertEqual(hz_fp, [])
+
+        safe_env_raw = "\n".join([
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml",
+            "--- /dev/null",
+            "+++ b/.github/workflows/ci.yml",
+            "@@ -0,0 +1,10 @@",
+            "+on: pull_request",
+            "+jobs:",
+            "+  test:",
+            "+    runs-on: ubuntu-latest",
+            "+    steps:",
+            "+      - env:",
+            "+          SAFE_MSG: |",
+            "+            ${{ github.event.pull_request.title }}",
+            "+        run: echo \"$SAFE_MSG\"",
+        ]) + "\n"
+        _, _, _, _, _, _, hz_safe = git_diff._analyze_and_filter_diff(safe_env_raw, (), [])
+        self.assertEqual(hz_safe, [])
+
+    def test_f5_cross_hunk_workspace_ci_workflow_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            wf = repo / ".github" / "workflows"
+            wf.mkdir(parents=True)
+            wf_lines = [
+                "name: pr",
+                "on:",
+                "  pull_request_target:",
+                "    types: [opened]",
+                "permissions:",
+                "  contents: read",
+                "  issues: read",
+                "  checks: read",
+                "  statuses: read",
+                "  actions: read",
+                "jobs:",
+                "  build:",
+                "    runs-on: ubuntu-latest",
+                "    steps:",
+                "      - name: Checkout",
+                "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                "        with:",
+                "          fetch-depth: 0",
+                "          persist-credentials: false",
+                "          submodules: false",
+                "          clean: true",
+                "      - name: Safe env",
+                "        env:",
+                "          A: 1",
+                "          B: 2",
+                "          C: 3",
+                "          D: 4",
+                "        run: echo ok",
+            ]
+            (wf / "pr.yml").write_text("\n".join(wf_lines) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "init workflow")
+            _git(repo, "checkout", "-qb", "feat/wf-targeted")
+            wf_lines[9] = "  actions: write"
+            wf_lines.insert(21, "          ref: ${{ github.event.pull_request.head.sha }}")
+            wf_lines.insert(28, "          PR_TITLE: ${{ github.event.pull_request.title }}")
+            (wf / "pr.yml").write_text("\n".join(wf_lines) + "\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "targeted edits")
+            bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            self.assertCountEqual(
+                [h.rule for h in bundle.ci_hazards],
+                ["workflow-broad-write-permission", "workflow-pr-target-head-checkout"],
+            )
+
+            order_raw = "\n".join([
+                "diff --git a/.github/workflows/order.yml b/.github/workflows/order.yml",
+                "--- /dev/null",
+                "+++ b/.github/workflows/order.yml",
+                "@@ -0,0 +1,10 @@",
+                "+on: pull_request_target",
+                "+permissions: { contents: write }",
+                "+jobs:",
+                "+  build:",
+                "+    runs-on: ubuntu-latest",
+                "+    steps:",
+                "+      - with:",
+                "+          ref: ${{ github.event.pull_request.head.sha }}",
+                "+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            ]) + "\n"
+            _, _, _, _, _, _, hz_order = git_diff._analyze_and_filter_diff(order_raw, (), [])
+            self.assertCountEqual(
+                [h.rule for h in hz_order],
+                [
+                    "workflow-pull-request-target",
+                    "workflow-broad-write-permission",
+                    "workflow-pr-target-head-checkout",
+                ],
+            )
+
+    def test_f6_truncated_numstat_reconciliation_and_shallow_merge_base(self) -> None:
+        raw_cut = "\n".join([
+            "diff --git a/src/big.py b/src/big.py",
+            "--- /dev/null",
+            "+++ b/src/big.py",
+            "@@ -0,0 +1,500 @@",
+            "+x = 1",
+            "+y = 2",
+        ]) + "\n"
+        _, stats, _, _, _, _, _ = git_diff._analyze_and_filter_diff(
+            raw_cut, (), [("src/big.py", "", 500, 10, False)]
+        )
+        self.assertEqual(len(stats), 1)
+        self.assertEqual(stats[0].additions, 500)
+        self.assertEqual(stats[0].deletions, 10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            origin.mkdir()
+            _init_repo(origin)
+            (origin / "a.py").write_text("A = 2\n", encoding="utf-8")
+            _git(origin, "add", ".")
+            _git(origin, "commit", "-qm", "c2")
+            _git(origin, "checkout", "-qb", "feat")
+            (origin / "b.py").write_text("B = 1\n", encoding="utf-8")
+            _git(origin, "add", ".")
+            _git(origin, "commit", "-qm", "f1")
+            (origin / "b.py").write_text("B = 2\n", encoding="utf-8")
+            _git(origin, "add", ".")
+            _git(origin, "commit", "-qm", "f2")
+            shallow = Path(tmp) / "shallow"
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", "feat", f"file://{origin}", str(shallow)],
+                check=True,
+                capture_output=True,
+            )
+            _git(shallow, "fetch", "--depth", "1", "origin", "main:refs/remotes/origin/main")
+            bundle = git_diff.collect_git_diff(shallow, base_ref="origin/main")
+            self.assertTrue(bundle.shallow_clone)
+
+    def test_f7_review_graph_no_self_import_fake_cycles_or_comment_stdlib_phantoms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "src" / "auth").mkdir(parents=True)
+            (repo / "src" / "billing").mkdir(parents=True)
+            (repo / "src" / "logging").mkdir(parents=True)
+            (repo / "src" / "http").mkdir(parents=True)
+            (repo / "src" / "auth" / "billing.py").write_text("FEE = 1\n", encoding="utf-8")
+            (repo / "src" / "billing" / "auth.py").write_text("OK = True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "seed submodules")
+            _git(repo, "checkout", "-qb", "feat/self-and-stdlib")
+            (repo / "src" / "auth" / "service.py").write_text(
+                "import logging\nfrom http.client import HTTPConnection\n"
+                "from src.auth.billing import FEE\nfrom . import billing\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "billing" / "service.py").write_text(
+                "from src.billing.auth import OK\nfrom .auth import OK as OK2\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "logging" / "log.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "src" / "http" / "srv.py").write_text("Y = 1\n", encoding="utf-8")
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_all.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "self and stdlib imports")
+            bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            graph = review_graph.build_module_graph(bundle, workspace=repo)
+            adv = pesco_lite.evaluate_pesco_lite(bundle, workspace=repo)
+            self.assertEqual(graph.edges, ())
+            self.assertEqual(graph.cycles, ())
+            self.assertNotEqual(adv.risk, pesco_lite.RISK_HIGH)
+
+        js_text = (
+            "// import { leak } from '../auth/secret';\n"
+            "/* require('../billing/pay') */\n"
+            "import '../shared/polyfill';\n"
+            "export const ok = 1;\n"
+        )
+        mods = {"src/ui", "src/auth", "src/billing", "src/shared"}
+        leafs = {"ui": ["src/ui"], "auth": ["src/auth"], "billing": ["src/billing"], "shared": ["src/shared"]}
+        self.assertEqual(
+            review_graph._js_import_deps("src/ui/app.ts", js_text, "src/ui", mods, leafs),
+            {"src/shared"},
+        )
+
+        go_text = (
+            "package ui\n"
+            "import (\n"
+            '    // "example.com/app/src/auth"\n'
+            '    "net/http"\n'
+            '    "example.com/app/src/shared"\n'
+            ")\n"
+        )
+        mods_go = {"src/ui", "src/auth", "src/http", "src/shared"}
+        leafs_go = {"ui": ["src/ui"], "auth": ["src/auth"], "http": ["src/http"], "shared": ["src/shared"]}
+        self.assertEqual(
+            review_graph._go_import_deps(go_text, "src/ui", mods_go, leafs_go),
+            {"src/shared"},
+        )
+
+    def test_f8_strict_sequential_chain_not_parallel_module_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _git(repo, "checkout", "-qb", "feat/chain4")
+            for mod in ("core", "repo", "service", "api"):
+                (repo / "src" / mod).mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "core" / "m.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "src" / "repo" / "m.py").write_text("from src.core import m\n", encoding="utf-8")
+            (repo / "src" / "service" / "m.py").write_text("from src.repo import m\n", encoding="utf-8")
+            (repo / "src" / "api" / "m.py").write_text("from src.service import m\n", encoding="utf-8")
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_chain.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "4-node strict chain")
+            bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            adv = pesco_lite.evaluate_pesco_lite(bundle, workspace=repo)
+            assert adv.module_graph is not None
+            self.assertEqual(len(adv.module_graph.waves), 4)
+            self.assertEqual(adv.module_graph.coupling_density, 0.25)
+            self.assertEqual(adv.topology, pesco_lite.TOPOLOGY_SEQUENTIAL_CHECKLIST)
+
+            _git(repo, "checkout", "-qb", "feat/indep3", "main")
+            for mod in ("alpha", "beta", "gamma"):
+                (repo / "src" / mod).mkdir(parents=True, exist_ok=True)
+                (repo / "src" / mod / "m.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_indep.py").write_text("assert True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "3 independent modules")
+            indep_bundle = git_diff.collect_git_diff(repo, base_ref="main")
+            indep_adv = pesco_lite.evaluate_pesco_lite(indep_bundle, workspace=repo)
+            self.assertEqual(indep_adv.topology, pesco_lite.TOPOLOGY_PARALLEL_MODULE_SPLIT)
+
+    def test_f9_pr_comment_rejects_bool_and_nonpositive_ids(self) -> None:
+        old_ev = os.environ.get("GITHUB_EVENT_PATH")
+        old_repo = os.environ.get("GITHUB_REPOSITORY")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ev = Path(tmp) / "event.json"
+                os.environ["GITHUB_EVENT_PATH"] = str(ev)
+                for bad_num in (True, False, 0, -5):
+                    ev.write_text(json.dumps({"pull_request": {"number": bad_num}}), encoding="utf-8")
+                    self.assertIsNone(pr_comment._detect_pr_number(), bad_num)
+                ev.write_text(json.dumps({"pull_request": {"number": 42}}), encoding="utf-8")
+                self.assertEqual(pr_comment._detect_pr_number(), 42)
+
+                import threading
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+                seen_methods: list[tuple[str, str]] = []
+                comments = [
+                    {
+                        "id": True,
+                        "body": pr_comment.STICKY_MARKER + " fake bool",
+                        "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    },
+                    {
+                        "id": 0,
+                        "body": pr_comment.STICKY_MARKER + " fake zero",
+                        "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    },
+                ]
+
+                class _Handler(BaseHTTPRequestHandler):
+                    def do_GET(self) -> None:
+                        seen_methods.append(("GET", self.path))
+                        data = json.dumps(comments).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                    def do_POST(self) -> None:
+                        seen_methods.append(("POST", self.path))
+                        data = json.dumps({"id": 77}).encode("utf-8")
+                        self.send_response(201)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                    def do_PATCH(self) -> None:
+                        seen_methods.append(("PATCH", self.path))
+                        self.send_response(200)
+                        self.send_header("Content-Length", "2")
+                        self.end_headers()
+                        self.wfile.write(b"{}")
+
+                    def log_message(self, *_args: object) -> None:
+                        pass
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    os.environ["GITHUB_REPOSITORY"] = "example/repo"
+                    action = pr_comment.post_or_update_pr_comment(
+                        pr_comment.STICKY_MARKER + "\nhello",
+                        github_token="ghs_test_token_value",
+                        github_api_url=f"http://127.0.0.1:{srv.server_port}",
+                    )
+                    self.assertEqual(action, "created")
+                    self.assertFalse(any(m == "PATCH" for m, _ in seen_methods), seen_methods)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+        finally:
+            if old_ev is None:
+                os.environ.pop("GITHUB_EVENT_PATH", None)
+            else:
+                os.environ["GITHUB_EVENT_PATH"] = old_ev
+            if old_repo is None:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+            else:
+                os.environ["GITHUB_REPOSITORY"] = old_repo
+
+    def test_fast_scanner_equivalence_on_multiline_unicode_and_precedence(self) -> None:
+        tok = "Xq9!mK2#pL8@vR4$wT7&yZ1*nB5"
+        multiline_cases = [
+            f'api_key\n= "{tok}"\n',
+            f'api_key =\n"{tok}"\n',
+            f'api_key = "\n{tok}"\n',
+            f'api_key\n  \n= "{tok}"\n',
+            f'api_key = "short"\ntoken = "{tok}"\n',
+        ]
+        redacted_count = 0
+        for text in multiline_cases:
+            red = git_diff.redact_secrets(text, ())
+            expected = git_diff.REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", text)
+            self.assertEqual(red, expected, text)
+            if tok not in expected:
+                self.assertNotIn(tok, red, text)
+                redacted_count += 1
+        self.assertGreaterEqual(redacted_count, 4)
+
+        unicode_text = f"api_\u212aey = '{tok}'\n\u017fecret = '{tok}'\n"
+        self.assertEqual(
+            git_diff.redact_secrets(unicode_text, ()),
+            git_diff.REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", unicode_text),
+        )
+
+        # Long SVG-like line must complete quickly without quadratic backtracking.
+        svg_line = '<path d="' + ("M1.2-3.4 " * 7000) + '"/>'
+        t0 = time.monotonic()
+        self.assertEqual(git_diff.redact_secrets(svg_line, ()), svg_line)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        sk_tok = "s" + "k-" + "live-" + "1234567890abcdefghij"
+        gh_tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        pem_hdr = "-----BEGIN RSA PRIVATE " + "KEY-----"
+        raw = "\n".join([
+            "diff --git a/src/prec.py b/src/prec.py",
+            "--- /dev/null",
+            "+++ b/src/prec.py",
+            "@@ -0,0 +1,4 @@",
+            f"+{gh_tok} and {sk_tok}",
+            f"+{gh_tok} and {pem_hdr}",
+            "\\ No newline at end of file",
+            f"+{gh_tok}",
+            f"+한글{gh_tok}",
+        ]) + "\n"
+        _, _, _, alerts, _, _, _ = git_diff._analyze_and_filter_diff(raw, (), [])
+        self.assertEqual(
+            [(a.line, a.rule) for a in alerts],
+            [
+                (1, "api-key-sk"),
+                (2, "private-key-header"),
+                (3, "github-token"),
+                (4, "github-token"),
+            ],
+        )
+
+        sample_added = [
+            f"x = '{gh_tok}'",
+            "plain_code = 42",
+            f'{{"client_secret": "{tok}"}}',
+            "api_key = 'your_placeholder_api_key_here'",
+        ]
+        sample_lines = [10, 11, 15, 20]
+        self.assertEqual(
+            git_diff._scan_file_added_lines(sample_added, sample_lines),
+            [(10, "github-token"), (15, "generic-high-entropy-secret")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

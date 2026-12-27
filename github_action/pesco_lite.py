@@ -245,7 +245,12 @@ def evaluate_pesco_lite(
     zero_test_source_edit = bundle.source_files > 0 and bundle.test_files == 0
     zero_test_blocked = fail_on_zero_tests and zero_test_source_edit
     check_failed = check_outcome is not None and check_outcome.exit_code != 0
-    coupled_chain = (
+    strict_sequential_chain = (
+        module_count >= 3
+        and len(module_graph.waves) == module_count
+        and not module_graph.cycles
+    )
+    coupled_chain = strict_sequential_chain or (
         module_count >= 3
         and module_graph.coupling_density >= 0.5
         and len(module_graph.waves) >= 3

@@ -362,6 +362,12 @@ def _allowed_github_api_base(raw_url: str) -> str:
     raise ValueError("GitHub API base URL must use HTTPS (api.github.com / GHES) or loopback HTTP.")
 
 
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def _detect_pr_number() -> int | None:
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
     if not event_path:
@@ -373,11 +379,15 @@ def _detect_pr_number() -> int | None:
     if not isinstance(payload, dict):
         return None
     pr = payload.get("pull_request")
-    if isinstance(pr, dict) and isinstance(pr.get("number"), int):
-        return int(pr["number"])
+    if isinstance(pr, dict):
+        num = _positive_int(pr.get("number"))
+        if num is not None:
+            return num
     issue = payload.get("issue")
-    if isinstance(issue, dict) and isinstance(issue.get("number"), int) and "pull_request" in issue:
-        return int(issue["number"])
+    if isinstance(issue, dict) and "pull_request" in issue:
+        num = _positive_int(issue.get("number"))
+        if num is not None:
+            return num
     return None
 
 
@@ -442,13 +452,13 @@ def post_or_update_pr_comment(
                 link_hdr = resp.headers.get("Link")
             if isinstance(comments, list):
                 for item in comments:
+                    comment_id = _positive_int(item.get("id")) if isinstance(item, dict) else None
                     if (
-                        isinstance(item, dict)
-                        and isinstance(item.get("id"), int)
+                        comment_id is not None
                         and _is_bot_comment(item)
                         and STICKY_MARKER in str(item.get("body", ""))
                     ):
-                        existing_id = int(item["id"])
+                        existing_id = comment_id
                         break
             if existing_id is not None:
                 break
