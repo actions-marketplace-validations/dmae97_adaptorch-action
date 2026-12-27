@@ -1050,6 +1050,74 @@ class DefectRegressionAndUpgradeTest(unittest.TestCase):
             else:
                 os.environ["GITHUB_REPOSITORY"] = old_repo
 
+    def test_fast_scanner_equivalence_on_multiline_unicode_and_precedence(self) -> None:
+        tok = "Xq9!mK2#pL8@vR4$wT7&yZ1*nB5"
+        multiline_cases = [
+            f'api_key\n= "{tok}"\n',
+            f'api_key =\n"{tok}"\n',
+            f'api_key = "\n{tok}"\n',
+            f'api_key\n  \n= "{tok}"\n',
+            f'api_key = "short"\ntoken = "{tok}"\n',
+        ]
+        redacted_count = 0
+        for text in multiline_cases:
+            red = git_diff.redact_secrets(text, ())
+            expected = git_diff.REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", text)
+            self.assertEqual(red, expected, text)
+            if tok not in expected:
+                self.assertNotIn(tok, red, text)
+                redacted_count += 1
+        self.assertGreaterEqual(redacted_count, 4)
+
+        unicode_text = f"api_\u212aey = '{tok}'\n\u017fecret = '{tok}'\n"
+        self.assertEqual(
+            git_diff.redact_secrets(unicode_text, ()),
+            git_diff.REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", unicode_text),
+        )
+
+        # Long SVG-like line must complete quickly without quadratic backtracking.
+        svg_line = '<path d="' + ("M1.2-3.4 " * 7000) + '"/>'
+        t0 = time.monotonic()
+        self.assertEqual(git_diff.redact_secrets(svg_line, ()), svg_line)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        sk_tok = "s" + "k-" + "live-" + "1234567890abcdefghij"
+        gh_tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        pem_hdr = "-----BEGIN RSA PRIVATE " + "KEY-----"
+        raw = "\n".join([
+            "diff --git a/src/prec.py b/src/prec.py",
+            "--- /dev/null",
+            "+++ b/src/prec.py",
+            "@@ -0,0 +1,4 @@",
+            f"+{gh_tok} and {sk_tok}",
+            f"+{gh_tok} and {pem_hdr}",
+            "\\ No newline at end of file",
+            f"+{gh_tok}",
+            f"+한글{gh_tok}",
+        ]) + "\n"
+        _, _, _, alerts, _, _, _ = git_diff._analyze_and_filter_diff(raw, (), [])
+        self.assertEqual(
+            [(a.line, a.rule) for a in alerts],
+            [
+                (1, "api-key-sk"),
+                (2, "private-key-header"),
+                (3, "github-token"),
+                (4, "github-token"),
+            ],
+        )
+
+        sample_added = [
+            f"x = '{gh_tok}'",
+            "plain_code = 42",
+            f'{{"client_secret": "{tok}"}}',
+            "api_key = 'your_placeholder_api_key_here'",
+        ]
+        sample_lines = [10, 11, 15, 20]
+        self.assertEqual(
+            git_diff._scan_file_added_lines(sample_added, sample_lines),
+            [(10, "github-token"), (15, "generic-high-entropy-secret")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

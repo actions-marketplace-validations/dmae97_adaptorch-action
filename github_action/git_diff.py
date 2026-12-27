@@ -6,6 +6,7 @@ and generic process execution. Zero proprietary AdaptOrch algorithms or scoring 
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import fnmatch
 import hashlib
@@ -316,6 +317,134 @@ REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_VENDOR_RULE_ANCHORS: tuple[tuple[str, ...], ...] = (
+    ("sk-",),
+    ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"),
+    ("ado_",),
+    ("AKIA", "ASIA"),
+    ("AIza",),
+    ("xox",),
+    ("_live_",),
+    ("gsk_",),
+    ("hf_",),
+    ("npm_",),
+    ("pypi-",),
+    ("glpat-",),
+    ("whsec_",),
+    ("sbp_",),
+    ("dop_v1_",),
+    ("xai-",),
+    ("SG.",),
+    ("://",),
+)
+_CREDENTIAL_ANCHORS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+    ("private-key-header", _PEM_BEGIN_RE, ("PRIVATE KEY-----",)),
+    *(
+        (name, pattern, anchors)
+        for (name, pattern), anchors in zip(CREDENTIAL_RULES[1:], _VENDOR_RULE_ANCHORS, strict=True)
+    ),
+)
+_REDACTION_ANCHORS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
+    zip(REDACTION_PATTERNS[:18], _VENDOR_RULE_ANCHORS, strict=True)
+)
+_SECRET_KEYWORDS: tuple[str, ...] = ("key", "secret", "token", "pass")
+_ASSIGN_CONT_RE = re.compile(r"""[=:]\s*["']?$""")
+
+
+def _scan_file_added_lines(
+    added_texts: list[str],
+    added_line_nos: list[int],
+) -> list[tuple[int, str]]:
+    if not added_texts:
+        return []
+    joined = "\n".join(added_texts)
+    matched_by_idx: dict[int, str] = {}
+    line_starts: list[int] | None = None
+    for rule_name, pattern, anchors in _CREDENTIAL_ANCHORS:
+        if not any(a in joined for a in anchors):
+            continue
+        if line_starts is None:
+            line_starts = []
+            offset = 0
+            for txt in added_texts:
+                line_starts.append(offset)
+                offset += len(txt) + 1
+        for match in pattern.finditer(joined):
+            idx = bisect.bisect_right(line_starts, match.start()) - 1
+            if idx not in matched_by_idx:
+                matched_by_idx[idx] = rule_name
+    joined_is_ascii = joined.isascii()
+    should_check_entropy = (not joined_is_ascii) or (
+        ("=" in joined or ":" in joined)
+        and any(kw in joined.lower() for kw in _SECRET_KEYWORDS)
+    )
+    if should_check_entropy:
+        for idx, txt in enumerate(added_texts):
+            if idx in matched_by_idx:
+                continue
+            if _detect_high_entropy_secret(txt):
+                matched_by_idx[idx] = "generic-high-entropy-secret"
+    if not matched_by_idx:
+        return []
+    return [(added_line_nos[idx], matched_by_idx[idx]) for idx in sorted(matched_by_idx)]
+
+
+def _line_needs_next(text: str, line_start: int, line_end: int) -> bool:
+    stripped = text[line_start:line_end].rstrip()
+    if not stripped or _ASSIGN_CONT_RE.search(stripped):
+        return True
+    if line_end >= len(text):
+        return False
+    nxt_start = line_end + 1
+    nxt_nl = text.find("\n", nxt_start)
+    nxt_end = len(text) if nxt_nl == -1 else nxt_nl
+    nxt_stripped = text[nxt_start:nxt_end].lstrip()
+    return not nxt_stripped or nxt_stripped[0] in {"=", ":"}
+
+
+def _redact_generic_assignments_selective(text: str, lowered: str) -> str:
+    pattern = REDACTION_PATTERNS[19]
+    if ("=" not in text and ":" not in text) or not any(kw in lowered for kw in _SECRET_KEYWORDS):
+        return text
+    hits: list[int] = []
+    for kw in _SECRET_KEYWORDS:
+        pos = lowered.find(kw)
+        while pos != -1:
+            hits.append(pos)
+            pos = lowered.find(kw, pos + len(kw))
+    if not hits:
+        return text
+    hits.sort()
+    n = len(text)
+    out: list[str] = []
+    cursor = 0
+    for pos in hits:
+        if pos < cursor:
+            continue
+        line_start = text.rfind("\n", 0, pos) + 1
+        if line_start < cursor:
+            continue
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        cur_start = line_start
+        while line_end < n and _line_needs_next(text, cur_start, line_end):
+            cur_start = line_end + 1
+            nxt_nl = text.find("\n", cur_start)
+            line_end = n if nxt_nl == -1 else nxt_nl
+        chunk_end = line_end + 1 if line_end < n else n
+        chunk = text[line_start:chunk_end]
+        if "=" in chunk or ":" in chunk:
+            if line_start > cursor:
+                out.append(text[cursor:line_start])
+            out.append(pattern.sub(r"\1[REDACTED]", chunk))
+            cursor = chunk_end
+    if not out:
+        return text
+    if cursor < n:
+        out.append(text[cursor:])
+    return "".join(out)
+
+
 def _shannon_entropy(text: str) -> float:
     if not text:
         return 0.0
@@ -333,6 +462,12 @@ def _is_path_like_candidate(candidate: str, lowered: str) -> bool:
 
 
 def _detect_high_entropy_secret(added_text: str) -> bool:
+    if added_text.isascii():
+        if "=" not in added_text and ":" not in added_text:
+            return False
+        low_line = added_text.lower()
+        if not any(kw in low_line for kw in _SECRET_KEYWORDS):
+            return False
     for match in _SECRET_ASSIGNMENT_RE.finditer(added_text):
         candidate = match.group(1) or match.group(2)
         if not candidate:
@@ -1044,9 +1179,11 @@ def _analyze_and_filter_diff(
     current_is_binary = False
     current_is_submodule = False
     current_in_hunk = False
-    current_pending_alerts: list[tuple[int, str]] = []
+    current_added_texts: list[str] = []
+    current_added_line_nos_list: list[int] = []
     current_pending_ci_hazards: list[tuple[int, str]] = []
     current_added_line_nos: set[int] = set()
+    current_is_ci = False
     ci_analyzer = _CiWorkflowAnalyzer()
 
     def record_sensitive(path: str) -> None:
@@ -1071,11 +1208,12 @@ def _analyze_and_filter_diff(
             submodule_paths.add(effective_path)
         if sensitive:
             record_sensitive(effective_path)
-        else:
+        elif effective_path and current_added_texts:
             # Always record added-line credential alerts even for excluded/lockfile hunks!
-            for ln_no, rule_name in current_pending_alerts:
-                if effective_path:
-                    secret_alerts.append(SecretAlert(file=effective_path, line=ln_no, rule=rule_name))
+            for ln_no, rule_name in _scan_file_added_lines(
+                current_added_texts, current_added_line_nos_list
+            ):
+                secret_alerts.append(SecretAlert(file=effective_path, line=ln_no, rule=rule_name))
         if exclude:
             return
         kept_chunks.append("\n".join(current_lines))
@@ -1122,9 +1260,11 @@ def _analyze_and_filter_diff(
             current_is_binary = False
             current_is_submodule = False
             current_in_hunk = False
-            current_pending_alerts = []
+            current_added_texts = []
+            current_added_line_nos_list = []
             current_pending_ci_hazards = []
             current_added_line_nos = set()
+            current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             ci_analyzer = _CiWorkflowAnalyzer()
             continue
         if not current_lines:
@@ -1148,8 +1288,10 @@ def _analyze_and_filter_diff(
                     current_path = _normalize_rel_path(target)
                 elif current_a_path:
                     current_path = current_a_path
+                current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             elif line.startswith("rename to "):
                 current_path = _unquote_git_path(line[len("rename to ") :])  # no "a/" or "b/" prefix here
+                current_is_ci = bool(CI_WORKFLOW_PATH_RE.search(current_path))
             elif line.startswith("rename from "):
                 current_a_path = _unquote_git_path(line[len("rename from ") :])
             elif line.startswith("Binary files ") or line == "GIT binary patch":
@@ -1164,25 +1306,19 @@ def _analyze_and_filter_diff(
             eff_line = max(1, current_line_no)
             current_added_line_nos.add(eff_line)
             added_text = line[1:]
-            matched_vendor = False
-            for rule_name, pattern in CREDENTIAL_RULES:
-                if pattern.search(added_text):
-                    current_pending_alerts.append((eff_line, rule_name))
-                    matched_vendor = True
-                    break
-            if not matched_vendor and _detect_high_entropy_secret(added_text):
-                current_pending_alerts.append(
-                    (eff_line, "generic-high-entropy-secret")
-                )
-            for hazard_rule in ci_analyzer.feed(added_text, is_added=True, line_no=eff_line):
-                current_pending_ci_hazards.append((eff_line, hazard_rule))
-            for deferred_ln, hazard_rule in ci_analyzer.pop_deferred_hazards():
-                current_pending_ci_hazards.append((deferred_ln, hazard_rule))
+            current_added_texts.append(added_text)
+            current_added_line_nos_list.append(eff_line)
+            if current_is_ci:
+                for hazard_rule in ci_analyzer.feed(added_text, is_added=True, line_no=eff_line):
+                    current_pending_ci_hazards.append((eff_line, hazard_rule))
+                for deferred_ln, hazard_rule in ci_analyzer.pop_deferred_hazards():
+                    current_pending_ci_hazards.append((deferred_ln, hazard_rule))
             current_line_no += 1
         elif line.startswith("-"):
             current_del += 1
         elif not line.startswith("\\"):  # "\\ No newline at end of file" is not a line of the file
-            ci_analyzer.feed(line[1:], is_added=False, line_no=current_line_no)
+            if current_is_ci:
+                ci_analyzer.feed(line[1:], is_added=False, line_no=current_line_no)
             current_line_no += 1
 
     flush()
@@ -1264,18 +1400,25 @@ def _redact_pem_blocks_linear(text: str) -> str:
 
 
 def redact_secrets(text: str, runtime_secrets: Iterable[str]) -> str:
-    redacted = _redact_pem_blocks_linear(text)
+    redacted = _redact_pem_blocks_linear(text) if "PRIVATE KEY-----" in text else text
     for secret in runtime_secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "[REDACTED]")
-    for pattern in REDACTION_PATTERNS:
+    for pattern, anchors in _REDACTION_ANCHORS:
+        if not any(a in redacted for a in anchors):
+            continue
         if pattern.groups == 2:
             redacted = pattern.sub(r"\1[REDACTED]\2", redacted)
-        elif pattern.groups == 1:
-            redacted = pattern.sub(r"\1[REDACTED]", redacted)
         else:
             redacted = pattern.sub("[REDACTED]", redacted)
-    return redacted
+    if not redacted.isascii():
+        redacted = REDACTION_PATTERNS[18].sub(r"\1[REDACTED]", redacted)
+        return REDACTION_PATTERNS[19].sub(r"\1[REDACTED]", redacted)
+    lowered = redacted.lower()
+    if "bearer" in lowered:
+        redacted = REDACTION_PATTERNS[18].sub(r"\1[REDACTED]", redacted)
+        lowered = redacted.lower()
+    return _redact_generic_assignments_selective(redacted, lowered)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
