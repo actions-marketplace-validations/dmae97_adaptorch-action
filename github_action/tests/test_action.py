@@ -51,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def outputs(path: Path) -> dict[str, str]:
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     result: dict[str, str] = {}
     while lines:
         key, delimiter = lines.pop(0).split("<<", 1)
@@ -93,15 +93,18 @@ class ActionTest(unittest.TestCase):
             "AO_API_KEY": TOKEN,
             "AO_PROMPT": "Private task contents",
             "AO_IDEMPOTENCY_KEY": IDEMPOTENCY,
-            "AO_PROVIDER": "openai",
-            "AO_PROVIDER_MODEL": "example-model",
-            "AO_PROVIDER_KEY": PROVIDER_KEY,
             "AO_WAIT_TIMEOUT": "5",
             "AO_POLL_INTERVAL": "1",
         })
         env.update(changes)
         process = subprocess.run(
-            [sys.executable, "-I", str(ACTION)], env=env, capture_output=True, text=True, timeout=10
+            [sys.executable, "-I", "-B", str(ACTION)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
         )
         return process, outputs(self.output)
 
@@ -127,18 +130,23 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(result["verification-status"], "PASSED")
         self.assertEqual(result["idempotency-key"], IDEMPOTENCY)
         self.assertEqual(len(result["report-sha256"]), 64)
-        self.assertEqual(json.loads((self.root / "report.json").read_text())["io"]["output"],
+        self.assertEqual(json.loads((self.root / "report.json").read_text(encoding="utf-8"))["io"]["output"],
                          "private output")
         assert self.server is not None
         self.assertEqual([request[0] for request in self.server.requests],
                          ["POST", "GET", "GET", "GET", "GET"])
         headers = {key.lower(): value for key, value in self.server.requests[0][2].items()}
         self.assertEqual(headers["idempotency-key"], IDEMPOTENCY)
-        self.assertEqual(headers["x-provider-key"], PROVIDER_KEY)
+        self.assertFalse(any(key.startswith(("x-provider", "x-byok")) for key in headers))
         self.assertEqual(json.loads(self.server.requests[0][3])["global_context"], "Private context")
         for _, _, headers, _ in self.server.requests[1:]:
-            self.assertFalse(any(key.lower().startswith("x-provider") for key in headers))
-        visible = process.stdout + process.stderr + self.summary.read_text() + self.output.read_text()
+            self.assertFalse(any(key.lower().startswith(("x-provider", "x-byok")) for key in headers))
+        visible = (
+            process.stdout
+            + process.stderr
+            + self.summary.read_text(encoding="utf-8")
+            + self.output.read_text(encoding="utf-8")
+        )
         for secret in (TOKEN, PROVIDER_KEY, "Private task contents", "Private context", "private output"):
             self.assertNotIn(secret, visible)
 
@@ -178,7 +186,7 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual(len(self.server.requests), 1)
         for secret in (TOKEN, PROVIDER_KEY):
-            self.assertNotIn(secret, process.stdout + process.stderr + self.summary.read_text())
+            self.assertNotIn(secret, process.stdout + process.stderr + self.summary.read_text(encoding="utf-8"))
 
     def test_mismatched_run_fails_closed(self) -> None:
         self.start([(201, {"run_id": "r1", "status": "QUEUED"}),
@@ -232,6 +240,14 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual([request[0] for request in self.server.requests], ["POST", "GET"])
 
+    def test_a_test_gate_that_a_hosted_run_would_ignore_is_refused(self) -> None:
+        self.start([])
+        process, _ = self.run_action(AO_TEST_GATE="enforce", AO_CHECK_COMMAND="pytest -q")
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("test-gate works without api-key only", process.stderr)
+        assert self.server is not None
+        self.assertEqual(self.server.requests, [])
+
     def test_generated_idempotency_key_is_the_key_sent_on_submission(self) -> None:
         self.start([(201, {"run_id": "r1", "status": "QUEUED"}),
                     (200, {"run_id": "r1", "status": "SUCCEEDED"})])
@@ -251,13 +267,19 @@ class ActionTest(unittest.TestCase):
         assert self.server is not None
         self.assertEqual(self.server.requests, [])
 
-    def test_outside_context_and_partial_provider_are_rejected(self) -> None:
+    def test_outside_context_and_byok_inputs_are_rejected_fail_closed(self) -> None:
         self.start([])
         process, _ = self.run_action(AO_CONTEXT_FILE="../outside")
         self.assertNotEqual(process.returncode, 0)
         self.output.write_text("")
-        process, _ = self.run_action(AO_PROVIDER_KEY="")
+        process, _ = self.run_action(
+            AO_PROVIDER="openai",
+            AO_PROVIDER_MODEL="gpt-4o",
+            AO_PROVIDER_KEY=PROVIDER_KEY,
+        )
         self.assertNotEqual(process.returncode, 0)
+        self.assertIn("byok_removed", process.stderr)
+        self.assertNotIn(PROVIDER_KEY, process.stdout + process.stderr)
         assert self.server is not None
         self.assertEqual(self.server.requests, [])
 
@@ -266,7 +288,7 @@ class ActionTest(unittest.TestCase):
         process, result = self.run_action()
         self.assertNotEqual(process.returncode, 0)
         self.assertNotIn("run-id", result)
-        self.assertNotIn("injected", process.stdout + process.stderr + self.output.read_text())
+        self.assertNotIn("injected", process.stdout + process.stderr + self.output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

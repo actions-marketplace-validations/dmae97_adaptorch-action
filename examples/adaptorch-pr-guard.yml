@@ -1,0 +1,15 @@
+name: AdaptOrch PR Guard
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dmae97/adaptorch-action@458a66377f75aca67db8bee2e42ef4859557e482 # v1.2.1
+        with:
+          comment-on-pr: 'false'

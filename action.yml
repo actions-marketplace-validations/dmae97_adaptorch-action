@@ -1,43 +1,107 @@
-name: AdaptOrch Run and Evidence
-description: Run an AdaptOrch task in GitHub Actions and inspect its execution and verification status.
+name: AdaptOrch PESCO-LITE PR Guard
+description: 'Shows whether a pull request hid or rewrote failing tests, and how many ran. Flags likely secrets. No API key.'
 author: ClassicMate
 branding:
-  icon: layers
-  color: blue
+  icon: shield
+  color: red
 inputs:
   api-key:
-    description: AdaptOrch API key; pass a GitHub Actions secret.
-    required: true
+    description: Optional AdaptOrch API key for hosted runs. Leave it out to check the pull request on the runner.
+    required: false
+  check-command:
+    description: Optional command that runs on the runner without a shell, for example npm test or python -m pytest -q. AdaptOrch and GitHub tokens are removed from its environment. Other secrets of the job stay there.
+    required: false
+  check-timeout-seconds:
+    description: Maximum wall-clock timeout in seconds for optional check-command (5 to 3600; default 300).
+    required: false
+    default: '300'
+  test-gate:
+    description: off, report or enforce. Reads what check-command says about each test, then runs it again with the tests of the base on the new code. enforce fails the job on FAIL, HOLD and REVIEW.
+    required: false
+    default: 'off'
+  test-report:
+    description: Workspace-relative path or glob of the JUnit XML that check-command writes. Leave empty for pytest, Vitest, Jest, node --test, Mocha, bun test, deno test and go test, which need no setup. Name the file when the gate says that check-command left no test report, for example because a script already names a report file.
+    required: false
+  test-proof:
+    description: Also run the new and edited tests of a change on the old code, and show how many of them fail without the change. Costs one more run of check-command when tests changed.
+    required: false
+    default: 'true'
+  gate-waiver-label:
+    description: Label that lets a HOLD or REVIEW through in enforce mode, in the run that adding it starts. A FAIL is never waived.
+    required: false
+    default: 'adaptorch-reviewed'
+  fail-on-secrets:
+    description: Fail the workflow when potential secrets or sensitive files (.env, *.pem, *.key) appear in the PR diff.
+    required: false
+    default: 'true'
+  fail-on-zero-tests:
+    description: Fail the workflow when source files change and no test file does.
+    required: false
+    default: 'false'
+  max-pr-size:
+    description: Optional local PESCO-LITE PR size gate (off, S, M, L, or XL). Fails if PR size meets or exceeds the cap.
+    required: false
+    default: 'off'
+  annotations:
+    description: Emit inline GitHub Actions annotations (::error / ::warning) for secret alerts, CI workflow touches, and shallow clones.
+    required: false
+    default: 'true'
+  sarif-file:
+    description: Optional new workspace-relative path to write a SARIF 2.1.0 report for GitHub Code Scanning (zero raw secrets).
+    required: false
+  receipt-file:
+    description: Optional new workspace-relative path to write a JSON record of the run with the base ref, commit, counts, check states and hashes. It holds no source code and is not signed.
+    required: false
+  include-git-diff:
+    description: When api-key is set, opt-in sanitized git diff collection attached to global_context for remote evaluation.
+    required: false
+    default: 'false'
+  diff-base-ref:
+    description: Optional git base ref for git diff, for example origin/release. Defaults to the base of the pull request, merge queue or push, or to HEAD~1, which covers only the changes since the commit before.
+    required: false
+  diff-paths:
+    description: Optional comma- or newline-separated workspace-relative pathspecs to include in git diff. Every check sees only these paths. An entry cannot start with an exclamation mark.
+    required: false
+  diff-exclude:
+    description: Optional comma- or newline-separated glob patterns to leave out of the counts and the redacted diff. Added lines are still scanned for credentials.
+    required: false
+  diff-max-bytes:
+    description: Maximum UTF-8 bytes of sanitized git diff to attach (1024 to 524288; default 12288 for hosted 16 KiB JSON limit).
+    required: false
+    default: '12288'
   provider:
-    description: BYOK provider name, supplied together with provider-model and provider-api-key.
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider inputs; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   provider-model:
-    description: BYOK model name.
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider-model; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   provider-api-key:
-    description: BYOK provider key; pass a GitHub Actions secret.
+    description: Deprecated (BYOK permanently removed). Omit this input.
+    deprecationMessage: 'BYOK removed (Zero-BYOK). Omit provider-api-key; use keyless PESCO-LITE or hosted api-key only.'
     required: false
   prompt:
-    description: Task prompt; choose exactly one of prompt, run-spec-file, or resume-run-id.
+    description: Remote task prompt; optional when include-git-diff is true, otherwise choose one of prompt, run-spec-file, or resume-run-id.
     required: false
   run-spec-file:
-    description: Workspace-relative path to a JSON run specification.
+    description: Workspace-relative path to a JSON run specification (remote mode).
     required: false
   context-file:
-    description: Optional workspace-relative UTF-8 context file to send with prompt.
+    description: Optional workspace-relative UTF-8 context file to send with prompt (remote mode).
     required: false
   resume-run-id:
-    description: Observe an existing run instead of submitting a new one.
+    description: Observe an existing remote run instead of submitting a new one (remote mode).
     required: false
   idempotency-key:
-    description: UUID for safely recovering the same logical submission; generated if omitted.
+    description: UUID for safely recovering the same logical submission; generated if omitted (remote mode).
     required: false
   api-url:
-    description: AdaptOrch API origin; HTTPS or loopback HTTP only.
+    description: AdaptOrch API origin; HTTPS or loopback HTTP only (remote mode).
     required: false
     default: https://adaptorch.com
   wait-timeout-seconds:
-    description: Maximum time to wait for a terminal run status, from 1 to 3600 seconds.
+    description: Maximum time to wait for a terminal remote run status, from 1 to 3600 seconds.
     required: false
     default: '180'
   poll-interval-seconds:
@@ -45,48 +109,167 @@ inputs:
     required: false
     default: '2'
   verification:
-    description: off, report, or required. Required fails unless verification is PASSED.
+    description: off, report, or required. Required fails unless remote server verification is PASSED.
     required: false
     default: report
   report-file:
-    description: Optional new workspace-relative path to save the terminal run JSON report.
+    description: Optional new workspace-relative path to save the terminal remote run JSON report.
     required: false
+  comment-on-pr:
+    description: Post or update one bot-owned sticky PR comment on pull_request events.
+    required: false
+    default: 'true'
+  github-token:
+    description: GitHub token used only to post or update the sticky PR comment (requires pull-requests write permission).
+    required: false
+    default: ${{ github.token }}
 outputs:
   run-id:
-    description: ID of the submitted or resumed run.
+    description: ID of the submitted or resumed remote run (when api-key is set).
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Run execution status; SUCCEEDED alone is not a correctness verdict.
+    description: Action status (SUCCEEDED or FAILED in keyless PESCO-LITE mode; server status in remote mode).
     value: ${{ steps.run.outputs.status }}
+  pesco-mode:
+    description: Local PESCO-LITE execution mode (local-lite when running without api-key).
+    value: ${{ steps.run.outputs.pesco-mode }}
+  pesco-topology:
+    description: Recommended local PESCO-LITE review topology (SINGLE_PASS, SEQUENTIAL_CHECKLIST, PARALLEL_MODULE_SPLIT, ESCALATE_GUARD).
+    value: ${{ steps.run.outputs.pesco-topology }}
+  pesco-risk:
+    description: Local PESCO-LITE structural risk tier (LOW, MEDIUM, HIGH, or BLOCKED).
+    value: ${{ steps.run.outputs.pesco-risk }}
+  pesco-reason:
+    description: Deterministic one-line structural rationale for the selected PESCO-LITE topology.
+    value: ${{ steps.run.outputs.pesco-reason }}
+  pesco-checks:
+    description: Compact summary of ordered local PESCO-LITE structural guard checks.
+    value: ${{ steps.run.outputs.pesco-checks }}
+  pesco-plan-json:
+    description: Deterministic JSON review stage plan with module coupling graph and wave order (keyless mode).
+    value: ${{ steps.run.outputs.pesco-plan-json }}
+  sarif-sha256:
+    description: SHA-256 of the generated SARIF 2.1.0 file, when sarif-file is set.
+    value: ${{ steps.run.outputs.sarif-sha256 }}
+  receipt-sha256:
+    description: Canonical SHA-256 self-digest of the generated Zero-Source receipt JSON, when receipt-file is set.
+    value: ${{ steps.run.outputs.receipt-sha256 }}
   result-status:
-    description: Server-reported result status, when available.
+    description: Server-reported result status, when available (remote mode).
     value: ${{ steps.run.outputs.result-status }}
   evaluation-status:
-    description: Server-reported evaluation status, when available.
+    description: Server-reported evaluation status, when available (remote mode).
     value: ${{ steps.run.outputs.evaluation-status }}
   verification-status:
-    description: Evidence verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE.
+    description: Server-reported verification status, NOT_REQUESTED, NOT_REPORTED, or UNAVAILABLE (remote mode).
     value: ${{ steps.run.outputs.verification-status }}
   idempotency-key:
-    description: Submission UUID; retain this for recovery after an uncertain response.
+    description: Submission UUID; retain this for recovery after an uncertain response (remote mode).
     value: ${{ steps.run.outputs.idempotency-key }}
   report-sha256:
-    description: SHA-256 of the downloaded report file, if requested.
+    description: SHA-256 of the downloaded report file, if requested (remote mode).
     value: ${{ steps.run.outputs.report-sha256 }}
+  diff-sha256:
+    description: SHA-256 of the sanitized git diff.
+    value: ${{ steps.run.outputs.diff-sha256 }}
+  diff-files:
+    description: Number of changed files included in the git diff.
+    value: ${{ steps.run.outputs.diff-files }}
+  diff-bytes:
+    description: UTF-8 byte size of the sanitized git diff.
+    value: ${{ steps.run.outputs.diff-bytes }}
+  diff-truncated:
+    description: Whether the sanitized git diff was truncated to diff-max-bytes or raw scan cap.
+    value: ${{ steps.run.outputs.diff-truncated }}
+  pr-size:
+    description: PR diff size bucket (XS, S, M, L, or XL).
+    value: ${{ steps.run.outputs.pr-size }}
+  additions:
+    description: Total added lines across included diff files.
+    value: ${{ steps.run.outputs.additions }}
+  deletions:
+    description: Total deleted lines across included diff files.
+    value: ${{ steps.run.outputs.deletions }}
+  test-files:
+    description: Count of modified test files detected by path convention.
+    value: ${{ steps.run.outputs.test-files }}
+  ci-files:
+    description: Count of modified CI/workflow or action definition files.
+    value: ${{ steps.run.outputs.ci-files }}
+  ci-hazards:
+    description: Total count of detected CI/workflow supply-chain hazards.
+    value: ${{ steps.run.outputs.ci-hazards }}
+  binary-files:
+    description: Count of modified binary files detected via git numstat.
+    value: ${{ steps.run.outputs.binary-files }}
+  secret-alerts:
+    description: Total count of detected credential patterns or sensitive-file edits.
+    value: ${{ steps.run.outputs.secret-alerts }}
+  check-exit-code:
+    description: Exit code of optional check-command in keyless PR Guard mode.
+    value: ${{ steps.run.outputs.check-exit-code }}
+  gate-verdict:
+    description: PASS, REVIEW, HOLD or FAIL, when test-gate is on.
+    value: ${{ steps.run.outputs.gate-verdict }}
+  gate-reasons:
+    description: Comma-separated reason codes of the test gate.
+    value: ${{ steps.run.outputs.gate-reasons }}
+  tests-executed:
+    description: Tests that ran on this change, or unknown.
+    value: ${{ steps.run.outputs.tests-executed }}
+  tests-skipped:
+    description: Tests that were skipped on this change, or unknown.
+    value: ${{ steps.run.outputs.tests-skipped }}
+  base-tests-gone:
+    description: Tests of the base that no longer pass and no longer run.
+    value: ${{ steps.run.outputs.base-tests-gone }}
+  base-tests-changed:
+    description: Tests of the base that pass only as this change rewrote them.
+    value: ${{ steps.run.outputs.base-tests-changed }}
+  tests-edited:
+    description: Tests that this change adds or edits.
+    value: ${{ steps.run.outputs.tests-edited }}
+  tests-failing-before:
+    description: Those new or edited tests that fail on the old code, so they show what the change does. "unknown" without test-proof.
+    value: ${{ steps.run.outputs.tests-failing-before }}
+  gate-suite-runs:
+    description: How often the gate ran check-command, the first run included.
+    value: ${{ steps.run.outputs.gate-suite-runs }}
+  pr-comment-action:
+    description: Sticky PR comment outcome (created, updated, skipped, or disabled).
+    value: ${{ steps.run.outputs.pr-comment-action }}
 runs:
   using: composite
   steps:
     - id: run
       shell: bash
       env:
+        PYTHONUTF8: '1'
         ADAPTORCH_ACTION_PATH: ${{ github.action_path }}
         AO_API_KEY: ${{ inputs.api-key }}
+        AO_CHECK_COMMAND: ${{ inputs.check-command }}
+        AO_CHECK_TIMEOUT_SECONDS: ${{ inputs.check-timeout-seconds }}
+        AO_TEST_GATE: ${{ inputs.test-gate }}
+        AO_TEST_REPORT: ${{ inputs.test-report }}
+        AO_TEST_PROOF: ${{ inputs.test-proof }}
+        AO_GATE_WAIVER_LABEL: ${{ inputs.gate-waiver-label }}
+        AO_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
+        AO_FAIL_ON_ZERO_TESTS: ${{ inputs.fail-on-zero-tests }}
+        AO_MAX_PR_SIZE: ${{ inputs.max-pr-size }}
+        AO_ANNOTATIONS: ${{ inputs.annotations }}
+        AO_SARIF_FILE: ${{ inputs.sarif-file }}
+        AO_RECEIPT_FILE: ${{ inputs.receipt-file }}
         AO_PROVIDER: ${{ inputs.provider }}
         AO_PROVIDER_MODEL: ${{ inputs.provider-model }}
         AO_PROVIDER_KEY: ${{ inputs.provider-api-key }}
         AO_PROMPT: ${{ inputs.prompt }}
         AO_SPEC_FILE: ${{ inputs.run-spec-file }}
         AO_CONTEXT_FILE: ${{ inputs.context-file }}
+        AO_INCLUDE_GIT_DIFF: ${{ inputs.include-git-diff }}
+        AO_DIFF_BASE_REF: ${{ inputs.diff-base-ref }}
+        AO_DIFF_PATHS: ${{ inputs.diff-paths }}
+        AO_DIFF_EXCLUDE: ${{ inputs.diff-exclude }}
+        AO_DIFF_MAX_BYTES: ${{ inputs.diff-max-bytes }}
         AO_RESUME_RUN_ID: ${{ inputs.resume-run-id }}
         AO_IDEMPOTENCY_KEY: ${{ inputs.idempotency-key }}
         AO_API_URL: ${{ inputs.api-url }}
@@ -94,4 +277,22 @@ runs:
         AO_POLL_INTERVAL: ${{ inputs.poll-interval-seconds }}
         AO_VERIFICATION: ${{ inputs.verification }}
         AO_REPORT_FILE: ${{ inputs.report-file }}
-      run: python3 -I "$ADAPTORCH_ACTION_PATH/github_action/main.py"
+        AO_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        AO_GITHUB_TOKEN: ${{ inputs.github-token }}
+        AO_GITHUB_API_URL: ${{ github.api_url }}
+      run: |
+        set -euo pipefail
+        PY_BIN=""
+        for cand in python3 python; do
+          if command -v "$cand" >/dev/null 2>&1; then
+            if "$cand" -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+              PY_BIN="$cand"
+              break
+            fi
+          fi
+        done
+        if [[ -z "$PY_BIN" ]]; then
+          echo "::error::AdaptOrch Action requires Python 3.11 or newer on the runner (add actions/setup-python)." >&2
+          exit 1
+        fi
+        exec "$PY_BIN" -I -B -X utf8 "$ADAPTORCH_ACTION_PATH/github_action/main.py"
